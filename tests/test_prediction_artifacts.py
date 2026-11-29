@@ -7,8 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from robert_exoplanets import Observation, Spectrum
+from robert_exoplanets.core import RobertDataError, SpectralGrid
 from robert_exoplanets.instruments import HighResolutionEmissionTemplate
 from robert_exoplanets.retrieval import (
     HeterogeneousLikelihood,
@@ -39,6 +41,101 @@ def _observation() -> Observation:
         wavelength_bin_edges=[0.5, 1.5, 2.5, 3.5],
         instrument="synthetic",
     )
+
+
+def _prediction_artifact_with_edges(edges: np.ndarray) -> BestFitPredictionArtifact:
+    wavelength = np.asarray([1.0, 2.0, 3.0])
+    observation = Observation.from_arrays(
+        wavelength=wavelength,
+        flux=[1.0, 2.0, 3.0],
+        uncertainty=[0.1, 0.2, 0.3],
+        wavelength_bin_edges=edges,
+        instrument="synthetic",
+    )
+    spectrum = Spectrum(
+        spectral_grid=SpectralGrid(values=wavelength, bin_edges=edges),
+        values=np.asarray([1.1, 1.9, 3.2]),
+        unit=observation.flux_unit,
+        observable=observation.observable,
+    )
+    return BestFitPredictionArtifact(
+        datasets={
+            "primary": BestFitPredictionDataset(
+                name="primary",
+                spectrum=spectrum,
+                observation=observation,
+            )
+        }
+    )
+
+
+def _rewrite_prediction_array(path: Path, name: str, value: np.ndarray) -> None:
+    with np.load(path, allow_pickle=False) as archive:
+        arrays = {key: np.array(archive[key], copy=True) for key in archive.files}
+    arrays[name] = value
+    np.savez_compressed(path, **arrays)
+
+
+def test_best_fit_prediction_roundtrip_preserves_per_bin_bounds(
+    tmp_path: Path,
+) -> None:
+    bounds = np.asarray([[0.5, 1.3], [1.7, 2.4], [2.6, 3.5]])
+    artifact = _prediction_artifact_with_edges(bounds)
+
+    write_best_fit_prediction(artifact, tmp_path)
+    restored = load_best_fit_prediction(tmp_path).datasets["primary"]
+
+    np.testing.assert_array_equal(restored.spectrum.spectral_grid.bin_edges, bounds)
+    np.testing.assert_array_equal(restored.observation.wavelength_bin_edges, bounds)
+
+
+def test_best_fit_prediction_roundtrip_preserves_legacy_edge_vectors(
+    tmp_path: Path,
+) -> None:
+    edges = np.asarray([0.5, 1.5, 2.5, 3.5])
+    artifact = _prediction_artifact_with_edges(edges)
+
+    write_best_fit_prediction(artifact, tmp_path)
+    restored = load_best_fit_prediction(tmp_path).datasets["primary"]
+
+    np.testing.assert_array_equal(restored.spectrum.spectral_grid.bin_edges, edges)
+    np.testing.assert_array_equal(restored.observation.wavelength_bin_edges, edges)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        (
+            "dataset_0000_model_coordinate",
+            np.asarray([[1.0], [2.0], [3.0]]),
+            "one-dimensional",
+        ),
+        (
+            "dataset_0000_model_coordinate",
+            np.asarray([1.0, np.nan, 3.0]),
+            "finite and one-dimensional",
+        ),
+        (
+            "dataset_0000_model_coordinate_edges",
+            np.asarray([[0.5, 1.0, 1.3], [1.7, 2.0, 2.4], [2.6, 3.0, 3.5]]),
+            "is invalid",
+        ),
+    ],
+)
+def test_best_fit_prediction_loader_rejects_malformed_arrays(
+    tmp_path: Path,
+    name: str,
+    value: np.ndarray,
+    message: str,
+) -> None:
+    artifact = _prediction_artifact_with_edges(
+        np.asarray([[0.5, 1.3], [1.7, 2.4], [2.6, 3.5]])
+    )
+    _, arrays_path = write_best_fit_prediction(artifact, tmp_path)
+    _rewrite_prediction_array(arrays_path, name, value)
+
+    with pytest.raises(RobertDataError, match=message):
+        load_best_fit_prediction(tmp_path)
 
 
 def test_best_fit_prediction_roundtrip_preserves_science_arrays(tmp_path: Path) -> None:

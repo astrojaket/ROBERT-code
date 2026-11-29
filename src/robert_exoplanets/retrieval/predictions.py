@@ -498,15 +498,25 @@ def write_best_fit_prediction(
     return json_path, arrays_path
 
 
-def _array(archive: Any, key: object, label: str, *, boolean: bool = False) -> np.ndarray:
+def _array(
+    archive: Any,
+    key: object,
+    label: str,
+    *,
+    boolean: bool = False,
+    allow_2d: bool = False,
+) -> np.ndarray:
     if not isinstance(key, str) or not key or key not in archive.files:
         raise RobertDataError(f"saved prediction is missing the {label} array")
     try:
         value = np.array(archive[key], copy=True)
     except (TypeError, ValueError) as exc:
         raise RobertDataError(f"saved prediction {label} array is invalid") from exc
-    if value.ndim != 1:
-        raise RobertDataError(f"saved prediction {label} array must be finite and one-dimensional")
+    if value.ndim != 1 and not (allow_2d and value.ndim == 2):
+        dimensions = "one- or two-dimensional" if allow_2d else "one-dimensional"
+        raise RobertDataError(
+            f"saved prediction {label} array must be finite and {dimensions}"
+        )
     if boolean:
         if value.dtype.kind != "b":
             raise RobertDataError(f"saved prediction {label} array must have boolean dtype")
@@ -516,7 +526,10 @@ def _array(archive: Any, key: object, label: str, *, boolean: bool = False) -> n
     except (TypeError, ValueError) as exc:
         raise RobertDataError(f"saved prediction {label} array is invalid") from exc
     if not np.all(np.isfinite(value)):
-        raise RobertDataError(f"saved prediction {label} array must be finite and one-dimensional")
+        dimensions = "one- or two-dimensional" if allow_2d else "one-dimensional"
+        raise RobertDataError(
+            f"saved prediction {label} array must be finite and {dimensions}"
+        )
     return value
 
 
@@ -534,7 +547,16 @@ def _load_spectrum(descriptor: Mapping[str, object], archive: Any, label: str) -
     uncertainty_key = descriptor.get("uncertainty")
     uncertainty = None if uncertainty_key is None else _array(archive, uncertainty_key, f"{label} uncertainty")
     edges_key = descriptor.get("coordinate_edges")
-    edges = None if edges_key is None else _array(archive, edges_key, f"{label} coordinate edges")
+    edges = (
+        None
+        if edges_key is None
+        else _array(
+            archive,
+            edges_key,
+            f"{label} coordinate edges",
+            allow_2d=True,
+        )
+    )
     try:
         grid = SpectralGrid(
             values=coordinate,
@@ -563,7 +585,16 @@ def _load_observation(descriptor: Mapping[str, object], archive: Any, label: str
     mask_key = descriptor.get("mask")
     mask = None if mask_key is None else _array(archive, mask_key, f"{label} mask", boolean=True)
     edges_key = descriptor.get("coordinate_edges")
-    edges = None if edges_key is None else _array(archive, edges_key, f"{label} coordinate edges")
+    edges = (
+        None
+        if edges_key is None
+        else _array(
+            archive,
+            edges_key,
+            f"{label} coordinate edges",
+            allow_2d=True,
+        )
+    )
     try:
         return Observation(
             wavelength=coordinate,
