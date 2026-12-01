@@ -6,12 +6,16 @@ import argparse
 import importlib.metadata
 import json
 from pathlib import Path
-import subprocess
 from time import perf_counter
 
 import numpy as np
 
-from run_stage9_replay import COMMON_CONTRACT_HASH, REPOSITORY, load_frozen_support, sha256
+from run_stage9_replay import (
+    COMMON_CONTRACT_HASH,
+    checkout_revision,
+    load_frozen_support,
+    sha256,
+)
 
 
 SCENARIOS = (
@@ -50,7 +54,7 @@ def main() -> None:
     expected = {"picaso": "4.1", "petitradtrans": "3.4.0"}.get(args.framework)
     if expected and version != expected:
         raise RuntimeError(f"Expected {args.framework} {expected}, found {version}")
-    revision = subprocess.check_output(["git", "-C", str(REPOSITORY), "rev-parse", "HEAD"], text=True).strip()
+    revision = checkout_revision()
     report = {"framework": args.framework, "framework_version": version,
               "robert_git_commit": revision, "common_contract_sha256": COMMON_CONTRACT_HASH,
               "opacity_mode": "archived_native", "scenarios": {}}

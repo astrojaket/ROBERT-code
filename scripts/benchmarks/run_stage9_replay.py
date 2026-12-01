@@ -6,6 +6,7 @@ import argparse
 from hashlib import file_digest
 import json
 from pathlib import Path
+import re
 import runpy
 import sys
 
@@ -31,6 +32,17 @@ INJECTOR_ARCHIVE_HASHES = {
 def sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
+
+
+def checkout_revision(repository: Path = REPOSITORY) -> str:
+    """Get the checked-out revision on compute nodes that lack Git."""
+    git = repository / ".git"
+    revision = (git / "HEAD").read_text().strip()
+    if revision.startswith("ref: refs/heads/"):
+        revision = (git / revision.removeprefix("ref: ")).read_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RuntimeError(f"No detached revision or loose branch ref in {git}")
+    return revision
 
 
 def load_frozen_support(frozen: Path) -> None:
@@ -73,8 +85,9 @@ def main() -> None:
     worker = runpy.run_path(str(frozen / RUNNER))
     worker["_validate_run"](run)
     if args.validate_only:
-        print(f"Validated {run['run_id']}")
+        print(f"Validated {run['run_id']} at {checkout_revision()}")
         return
+    print(f"Stage 9 replay source {checkout_revision()}", flush=True)
     sys.argv = [str(frozen / RUNNER), str(config)]
     worker["main"]()
 
