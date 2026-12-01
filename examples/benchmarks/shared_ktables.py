@@ -506,7 +506,7 @@ def make_robert_native_forward(
                 name: CorrelatedKOpacityProvider(
                     {name: table},
                     name=f"shared-pRT-{name}",
-                    interpolation="log_pressure_temperature_log_k",
+                    interpolation="log_pressure_temperature_log_k_clip",
                 )
                 for name, table in self.tables.items()
             }
