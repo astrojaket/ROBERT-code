@@ -278,6 +278,8 @@ def _run_shared_stage2(
 ) -> dict[str, np.ndarray]:
     """Run each isolated absorber with a singleton shared-table mixer."""
 
+    from picaso41_public_api import picaso41_exclude_mol
+
     gas_names = [str(value) for value in contract["gas_name"]]
     case_species = [str(value) for value in contract["species_name"]]
     case_count = len(case_species)
@@ -289,6 +291,7 @@ def _run_shared_stage2(
     finite = np.zeros(case_count, dtype=bool)
     wavelength = np.empty(0)
     weights: np.ndarray | None = None
+    exclude_mol = picaso41_exclude_mol(continuum=gas_names, rayleigh=gas_names)
 
     for species in MOLECULAR_SPECIES:
         selected = [index for index, value in enumerate(case_species) if value == species]
@@ -296,10 +299,6 @@ def _run_shared_stage2(
             continue
         opacity = _make_opacity(database, (species,), expected_axes=bundle)
         for case_index in selected:
-            exclude_mol = worker.picaso41_exclude_mol(
-                continuum=gas_names,
-                rayleigh=gas_names,
-            )
             case = _picaso_case_setup(
                 contract,
                 case_index,

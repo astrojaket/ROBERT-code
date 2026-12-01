@@ -52,3 +52,19 @@ CO. Use a separate result directory for the Li2015 suite.
 
 The jobs can start only when the matching forward files pass validation.
 Check the saved products as well as the Slurm status before reporting a result.
+
+## Line-only forward result
+
+The line-only forward check passed for all four scenarios in all three codes.
+The table gives the root mean square difference in eclipse depth over the
+300 bins from 0.6 to 12 µm for the clear, inverted atmosphere.
+
+| Code pair | Native line tables (ppm) | Shared line tables (ppm) |
+| --- | ---: | ---: |
+| ROBERT and PICASO | 48.14 | 7.55 |
+| ROBERT and petitRADTRANS | 2.92 | 2.59 |
+| PICASO and petitRADTRANS | 49.22 | 7.30 |
+
+These spectra use ROBERT commit `8ec4d6d5803bda5d5966901ad8207ae7e04b4fb4`.
+Both sets disable CIA and gas Rayleigh scattering and use the same complete
+comparison bins.
