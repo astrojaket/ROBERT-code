@@ -12,7 +12,7 @@ import sys
 
 import numpy as np
 
-from run_shared_ktable_emission import CANONICAL_SHA256, prt_line_only_forward
+from run_shared_ktable_emission import CANONICAL_SHA256, make_prt_forward
 from run_stage9_replay import (
     COMMON_CONTRACT_HASH,
     REPOSITORY,
@@ -25,12 +25,12 @@ from run_stage9_replay import (
 PRIORITY_RUN = "clear_inverted__inj-picaso__ret-robert__030ppm__mean"
 
 
-def forward_product(directory, framework, scenario, mode, wavelength):
+def forward_product(directory, framework, scenario, mode, wavelength, *, cia):
     path = directory / f"{framework}.npz"
     metadata = json.loads(path.with_suffix(".json").read_text())
     if (
         metadata["framework"] != framework
-        or metadata["cia"]
+        or metadata["cia"] != cia
         or metadata["gas_rayleigh"]
     ):
         raise ValueError(f"Unexpected forward setup in {path}")
@@ -45,14 +45,23 @@ def forward_product(directory, framework, scenario, mode, wavelength):
         raise ValueError(f"Invalid injection in {path}")
     if np.any(depth[(wavelength >= 0.6) & (wavelength <= 12.0)] < 0.0):
         raise ValueError(f"Negative eclipse depth in the benchmark range: {path}")
-    return depth, sha256(path), metadata["robert_git_commit"]
+    return depth, sha256(path), metadata
 
 
 def make_forward(
-    native, retriever, common, scenario, mode, shared_paths, picaso_database
+    native, retriever, common, scenario, mode, shared_paths, picaso_database, cia_tables
 ):
     if retriever == "petitradtrans":
-        return prt_line_only_forward(native, common, scenario)
+        line_root = (
+            Path(os.environ["STAGE9_PRT_INPUT_DATA"]) / "opacities/lines/correlated_k"
+        )
+        for gas, source in shared_paths.items():
+            actual = sorted((line_root / gas).glob("*/*.h5"))
+            if len(actual) != 1 or actual[0].resolve() != source:
+                raise ValueError(
+                    f"petitRADTRANS could select a different file for {gas}"
+                )
+        return make_prt_forward(native, common, scenario, cia=bool(cia_tables))
     if mode == "native":
         forward = native.RobertNativeForward(common, scenario)
         forward.cia_tables.clear()
@@ -74,11 +83,18 @@ def make_forward(
     if dict(bundle.source_sha256) != CANONICAL_SHA256:
         raise ValueError("Shared retrieval tables differ from the forward benchmark")
     if retriever == "robert":
-        return make_robert_native_forward(common, scenario, bundle)
+        return make_robert_native_forward(
+            common, scenario, bundle, cia_tables=cia_tables
+        )
 
     from picaso_shared_ktables import make_picaso_shared_forward
 
-    return make_picaso_shared_forward(common, scenario, bundle, picaso_database)
+    forward = make_picaso_shared_forward(common, scenario, bundle, picaso_database)
+    if cia_tables:
+        from shared_cia import install_picaso_cia
+
+        install_picaso_cia(forward, cia_tables)
+    return forward
 
 
 def write_predictive(path, **arrays):
@@ -95,6 +111,7 @@ def main():
     parser.add_argument("shared_paths", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--mode", required=True, choices=("native", "shared"))
+    parser.add_argument("--common-cia", action="store_true")
     parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args()
     frozen = args.frozen_source.resolve(strict=True)
@@ -112,6 +129,8 @@ def main():
         parser.error(
             "The native line-only control is defined for the priority 30 ppm case"
         )
+    if args.mode == "native" and args.common_cia:
+        parser.error("Use the line-only controls for the native-table comparison")
     common_path = Path(run["common_contract"])
     if sha256(common_path) != COMMON_CONTRACT_HASH:
         raise ValueError("The common atmosphere contract differs from the benchmark")
@@ -122,22 +141,26 @@ def main():
     retriever = run["retriever"]
     scenario = run["scenario"]
     products = args.forward_products.resolve(strict=True)
-    depth, injection_hash, forward_revision = forward_product(
-        products, injector, scenario, args.mode, wavelength
+    depth, injection_hash, injection_metadata = forward_product(
+        products, injector, scenario, args.mode, wavelength, cia=args.common_cia
     )
     # Require the corresponding forward check for the retriever as well.
-    _, _, retrieval_forward_revision = forward_product(
-        products, retriever, scenario, args.mode, wavelength
+    _, _, retrieval_metadata = forward_product(
+        products, retriever, scenario, args.mode, wavelength, cia=args.common_cia
     )
-    if forward_revision != retrieval_forward_revision:
-        raise ValueError("The injector and retriever used different forward revisions")
+    for key in ("robert_git_commit", "shared_line_opacity_sha256", "shared_cia_sha256"):
+        if injection_metadata.get(key) != retrieval_metadata.get(key):
+            raise ValueError(
+                f"The injector and retriever forward runs disagree on {key}"
+            )
+    forward_revision = injection_metadata["robert_git_commit"]
     paths = {
         gas: Path(path).resolve(strict=True)
         for gas, path in json.loads(args.shared_paths.read_text()).items()
     }
     if set(paths) != set(CANONICAL_SHA256):
         raise ValueError("The same four molecular tables are required")
-    picaso_database = products / "picaso-shared-database"
+    picaso_database = products.parent / "line-only/picaso-shared-database"
     if not picaso_database.is_dir():
         raise ValueError(
             "The matched PICASO forward run did not produce its ExoMol database"
@@ -188,8 +211,28 @@ def main():
         instrument="stage9-r100",
     )
     definitions = archived_worker["parameter_definitions"](scenario)
+    cia_tables, cia_hashes = {}, {}
+    if args.common_cia:
+        from shared_cia import load_common_cia
+
+        cia_input = load_common_cia(Path(os.environ["STAGE9_PRT_INPUT_DATA"]))
+        cia_tables = cia_input["tables"]
+        cia_hashes = {
+            pair: source["sha256"] for pair, source in cia_input["identifiers"].items()
+        }
+        if cia_hashes != injection_metadata.get("shared_cia_sha256"):
+            raise ValueError(
+                "CIA in the retrieval differs from the shared forward model"
+            )
     forward = make_forward(
-        native, retriever, common, scenario, args.mode, paths, picaso_database
+        native,
+        retriever,
+        common,
+        scenario,
+        args.mode,
+        paths,
+        picaso_database,
+        cia_tables,
     )
     opacity_inputs = (
         CANONICAL_SHA256
@@ -197,7 +240,7 @@ def main():
         else {gas: item["sha256"] for gas, item in forward.line_source_metadata.items()}
     )
     problem = RetrievalProblem(
-        name=f"{run['run_id']}__{args.mode}_line_only",
+        name=f"{run['run_id']}__{args.mode}_{'common_cia' if cia_tables else 'line_only'}",
         observation=observation,
         parameters=RetrievalParameterSet(
             tuple(
@@ -217,11 +260,11 @@ def main():
             "forward_commit": forward_revision,
             "opacity_mode": args.mode,
             "injection_products_sha256": injection_hash,
-            "collision_induced_absorption": "disabled",
+            "collision_induced_absorption": "shared" if cia_tables else "disabled",
             "gas_rayleigh": "disabled",
             "likelihood_uncertainty_ppm": str(run["noise_ppm"]),
         },
-        opacity_identifiers=opacity_inputs,
+        opacity_identifiers={**opacity_inputs, **cia_hashes},
     )
     result = run_retrieval(
         problem,
@@ -288,7 +331,10 @@ def main():
             vmr_draws=chemistry,
             cloud_cumulative_tau_5um_draws=np.asarray(cloud_tau),
         )
-        print(f"Converged. Saved 100 matched posterior draws in {indices_path}", flush=True)
+        print(
+            f"Converged. Saved 100 matched posterior draws in {indices_path}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

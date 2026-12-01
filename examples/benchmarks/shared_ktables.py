@@ -454,8 +454,10 @@ def make_robert_native_forward(
     common: Mapping[str, Any],
     scenario_name: str,
     bundle: SharedKTableBundle,
+    *,
+    cia_tables: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Build the frozen ROBERT native adapter without CIA tables or I/O.
+    """Build the frozen ROBERT native adapter with the supplied opacity tables.
 
     The frozen adapter module must already be importable, normally after the
     caller has run its ``load_frozen_support`` guard. The common H2O table sets
@@ -476,8 +478,8 @@ def make_robert_native_forward(
             f"{tuple(frozen.MOLECULAR_SPECIES)}"
         )
 
-    class MolecularOnlyRobertNativeForward(frozen.RobertNativeForward):
-        """Stage-9 native line-opacity path with CIA disabled."""
+    class SharedRobertNativeForward(frozen.RobertNativeForward):
+        """Stage-9 native transfer with shared line and optional CIA tables."""
 
         def __init__(self) -> None:
             frozen.NativeForward.__init__(self, common, scenario_name)
@@ -487,6 +489,7 @@ def make_robert_native_forward(
             )
 
             self.tables = dict(bundle.tables)
+            self.cia_tables = dict(cia_tables or {})
             self.shared_table_bundle = bundle
             self.shared_table_provenance = bundle.provenance()
             first = self.tables["H2O"]
@@ -515,7 +518,7 @@ def make_robert_native_forward(
                 for name, provider in self.providers.items()
             }
             self.prepared = PreparedCorrelatedKOpacity(
-                provider_name="shared-pRT-HDF-four-species-no-CIA",
+                provider_name="shared-pRT-HDF-four-species",
                 spectral_grid=spectral_grid,
                 pressure_grid=self.pressure,
                 species=bundle.species,
@@ -525,7 +528,7 @@ def make_robert_native_forward(
                 metadata={
                     "gas_combination": "random_overlap",
                     "line_source_sha256": bundle.common_axes_sha256,
-                    "cia": "disabled",
+                    "cia": "shared" if self.cia_tables else "disabled",
                 },
             )
             self.g_weights = np.asarray(first.g_weights, dtype=float)
@@ -537,6 +540,7 @@ def make_robert_native_forward(
                 AtmosphereState,
                 EvaluatedCorrelatedKOpacity,
                 assemble_gas_optical_depth,
+                cia_optical_depth,
                 gauss_legendre_disk_geometry,
                 planck_radiance_wavelength,
                 solve_emission,
@@ -579,7 +583,7 @@ def make_robert_native_forward(
                 metadata={
                     "source": "shared pRT HDF",
                     "common_axes_sha256": bundle.common_axes_sha256,
-                    "cia": "disabled",
+                    "cia": "shared" if self.cia_tables else "disabled",
                 },
             )
             gas = assemble_gas_optical_depth(
@@ -591,11 +595,22 @@ def make_robert_native_forward(
                 gas_combination="random_overlap",
                 retain_species_tau=False,
             )
+            continuum = [
+                cia_optical_depth(
+                    gas,
+                    table,
+                    coefficient_interpolation="log",
+                    temperature_extrapolation="clip",
+                    spectral_extrapolation="zero",
+                )
+                for table in self.cia_tables.values()
+            ]
             if not self.scenario.cloudy:
                 result = solve_emission(
                     gas,
                     geometry=gauss_legendre_disk_geometry(n_mu=8),
                     bottom_boundary="blackbody",
+                    additional_optical_depths=continuum,
                     multiple_scattering_backend="none",
                 )
                 return self.wavelength, np.pi * np.asarray(result.radiance.values)
@@ -608,6 +623,8 @@ def make_robert_native_forward(
                 extinction_slope=0.0,
             )[..., None]
             extinction = np.asarray(gas.total_tau, dtype=float) + cloud
+            for component in continuum:
+                extinction += component.tau[..., None]
             omega = np.divide(
                 cloud * state.cloud_single_scattering_albedo,
                 extinction,
@@ -636,7 +653,7 @@ def make_robert_native_forward(
             )
             return self.wavelength, np.pi * np.asarray(result.radiance)
 
-    return MolecularOnlyRobertNativeForward()
+    return SharedRobertNativeForward()
 
 
 def synthetic_loader_check() -> dict[str, Any]:

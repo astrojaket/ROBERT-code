@@ -30,8 +30,8 @@ CANONICAL_SHA256 = {
 }
 
 
-def prt_line_only_forward(native, common, scenario):
-    """Keep the Stage 9 pRT transfer setup and omit continuum absorption."""
+def make_prt_forward(native, common, scenario, *, cia=False):
+    """Keep the Stage 9 petitRADTRANS transfer and select the common CIA pairs."""
     from petitRADTRANS.radtrans import Radtrans
 
     forward = native.PetitRadtransNativeForward.__new__(
@@ -44,7 +44,7 @@ def prt_line_only_forward(native, common, scenario):
         pressures=forward.pressure.centers,
         wavelength_boundaries=np.array([0.3, 12.1]),
         line_species=list(native.PRT_LINE_SPECIES.values()),
-        gas_continuum_contributors=[],
+        gas_continuum_contributors=list(native.PRT_CIA_SPECIES.values()) if cia else [],
         rayleigh_species=[],
         cloud_species=[],
         scattering_in_emission=forward.scenario.cloud == "grey_isotropic_scattering",
@@ -68,6 +68,16 @@ def main():
     )
     parser.add_argument("output", type=Path)
     parser.add_argument("--picaso-shared-database", type=Path)
+    parser.add_argument(
+        "--reuse-picaso-database",
+        action="store_true",
+        help="Use an already verified converted database for a retry",
+    )
+    parser.add_argument(
+        "--common-cia",
+        action="store_true",
+        help="Use the shared H2-H2 and H2-He CIA files in every code",
+    )
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists() or output.with_suffix(".json").exists():
@@ -94,6 +104,12 @@ def main():
         raise ValueError(
             "Shared opacity bytes differ from the October ExoMol pRT tables"
         )
+    cia_tables, cia_sources = {}, {}
+    if args.common_cia:
+        from shared_cia import load_common_cia
+
+        cia_input = load_common_cia(Path(os.environ["STAGE9_PRT_INPUT_DATA"]))
+        cia_tables, cia_sources = cia_input["tables"], cia_input["identifiers"]
     report = {
         "framework": args.framework,
         "framework_version": importlib.metadata.version(args.framework)
@@ -102,7 +118,11 @@ def main():
         "robert_git_commit": checkout_revision(),
         "shared_line_opacity_sha256": dict(bundle.source_sha256),
         "shared_opacity_axes_sha256": bundle.common_axes_sha256,
-        "cia": False,
+        "cia": args.common_cia,
+        "shared_cia_sha256": {
+            pair: source["sha256"] for pair, source in cia_sources.items()
+        },
+        "shared_cia_sources": cia_sources,
         "gas_rayleigh": False,
         "co_perturbation": "uniform across all cells, +/-0.1 dex",
         "scenarios": {},
@@ -127,15 +147,32 @@ def main():
         database = args.picaso_shared_database.resolve()
         if database.is_relative_to(archive.parent):
             raise ValueError("The shared database must be outside the October archive")
-        write_picaso_resortrebin_database(bundle, database)
+        if args.common_cia or args.reuse_picaso_database:
+            if not database.is_dir():
+                raise ValueError(
+                    "Complete and verify the PICASO molecular database before reusing it"
+                )
+            import h5py
+
+            for gas, expected in CANONICAL_SHA256.items():
+                with h5py.File(database / f"{gas}_1460.hdf5", "r") as source:
+                    if source.attrs["robert_source_sha256"] != expected:
+                        raise ValueError(f"Converted PICASO source differs for {gas}")
+        else:
+            write_picaso_resortrebin_database(bundle, database)
     arrays = {}
+    picaso_forwards = {}
     for scenario in SCENARIOS:
         truth = native.truth_parameters(common, scenario)
         perturbed_low = {**truth, "log10_vmr_CO": truth["log10_vmr_CO"] - 0.1}
         perturbed_high = {**truth, "log10_vmr_CO": truth["log10_vmr_CO"] + 0.1}
         report["scenarios"][scenario] = {}
-        for mode in ("native", "shared"):
-            if args.framework == "petitradtrans" and mode == "shared":
+        for mode in ("shared",) if args.common_cia else ("native", "shared"):
+            if (
+                args.framework == "petitradtrans"
+                and mode == "shared"
+                and not args.common_cia
+            ):
                 for key in ("depth", "co_response"):
                     arrays[f"shared_{scenario}_{key}"] = arrays[
                         f"native_{scenario}_{key}"
@@ -145,17 +182,36 @@ def main():
                 ].copy()
                 continue
             if args.framework == "petitradtrans":
-                forward = prt_line_only_forward(native, common, scenario)
-            elif args.framework == "picaso":
-                forward = (
-                    make_picaso_native_line_only_forward(
-                        common, scenario, Path(os.environ["STAGE9_PICASO_CK_DIRECTORY"])
-                    )
-                    if mode == "native"
-                    else make_picaso_shared_forward(common, scenario, bundle, database)
+                forward = make_prt_forward(
+                    native, common, scenario, cia=args.common_cia
                 )
+            elif args.framework == "picaso":
+                if mode not in picaso_forwards:
+                    forward = (
+                        make_picaso_native_line_only_forward(
+                            common,
+                            scenario,
+                            Path(os.environ["STAGE9_PICASO_CK_DIRECTORY"]),
+                        )
+                        if mode == "native"
+                        else make_picaso_shared_forward(
+                            common, scenario, bundle, database
+                        )
+                    )
+                    if args.common_cia:
+                        from shared_cia import install_picaso_cia
+
+                        install_picaso_cia(forward, cia_tables)
+                    picaso_forwards[mode] = forward
+                else:
+                    # These cases share the pressure and opacity grids. Reuse the
+                    # loaded database and let native_flux build each atmosphere.
+                    forward = picaso_forwards[mode]
+                    forward.scenario = native.scenario_by_name(scenario)
             elif mode == "shared":
-                forward = make_robert_native_forward(common, scenario, bundle)
+                forward = make_robert_native_forward(
+                    common, scenario, bundle, cia_tables=cia_tables
+                )
             else:
                 forward = native.RobertNativeForward(common, scenario)
                 forward.cia_tables.clear()

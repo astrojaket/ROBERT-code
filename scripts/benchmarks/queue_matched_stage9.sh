@@ -8,7 +8,19 @@ archive="${1:?October benchmark root}"
 project="${2:?new retrieval project root}"
 phase="${3:?paired or matrix}"
 forward_project="${4:?validated shared forward project}"
+dependency="${5:-}"
 [[ "$phase" == paired || "$phase" == matrix ]]
+forward_set=line-only
+extra=()
+after=()
+if [[ -n "$dependency" ]]; then
+    [[ "$dependency" =~ ^[0-9]+(:[0-9]+)*$ ]]
+    after=(--runafter "$dependency")
+fi
+if [[ "$phase" == matrix ]]; then
+    forward_set=common-cia
+    extra+=(--common-cia)
+fi
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 revision="$(git -C "$repo" rev-parse HEAD)"
 [[ "$(cat "$repo/.git/HEAD")" == "$revision" ]]
@@ -48,27 +60,29 @@ for row, mode in planned:
     print(mode, row["run_id"], row["retriever"], relative, sep="\t")
 PY
 plan="$("$python" -c "$plan_code" "$run_index" "$phase" "$priority")"
-for framework in robert picaso petitradtrans; do
-    [[ -s "$forward_project/line-only/$framework.npz" && -s "$forward_project/line-only/$framework.json" ]]
-done
 [[ -d "$forward_project/line-only/picaso-shared-database" ]]
-while IFS=$'\t' read -r mode run_id retriever relative; do
-    [[ -n "$run_id" ]]
-    if awk -F '\t' -v mode="$mode" -v run="$run_id" '$1==mode && $2==run {found=1} END {exit !found}' "$project/submissions.tsv"; then
-        continue
-    fi
-    "$python" "$repo/scripts/benchmarks/run_matched_stage9.py" \
-      "$frozen" "$archive/stage9/$relative" "$forward_project/line-only" \
-      "$forward_project/shared-ktable-paths.json" "$project/$mode/${relative%/run.json}" --mode "$mode" --validate-only
-done <<< "$plan"
+if [[ -z "$dependency" ]]; then
+    for framework in robert picaso petitradtrans; do
+        [[ -s "$forward_project/$forward_set/$framework.npz" && -s "$forward_project/$forward_set/$framework.json" ]]
+    done
+    while IFS=$'\t' read -r mode run_id retriever relative; do
+        [[ -n "$run_id" ]]
+        if awk -F '\t' -v mode="$mode" -v run="$run_id" '$1==mode && $2==run {found=1} END {exit !found}' "$project/submissions.tsv"; then
+            continue
+        fi
+        "$python" "$repo/scripts/benchmarks/run_matched_stage9.py" \
+          "$frozen" "$archive/stage9/$relative" "$forward_project/$forward_set" \
+          "$forward_project/shared-ktable-paths.json" "$project/$mode/${relative%/run.json}" --mode "$mode" --validate-only "${extra[@]}"
+    done <<< "$plan"
+fi
 while IFS=$'\t' read -r mode run_id retriever relative; do
     if awk -F '\t' -v mode="$mode" -v run="$run_id" '$1==mode && $2==run {found=1} END {exit !found}' "$project/submissions.tsv"; then
         continue
     fi
     case "$retriever" in robert) memory=16 ;; picaso|petitradtrans) memory=8 ;; esac
-    result=$(/usr/local/shared/bin/addqueue --sbatch -q redwood -r -s -n 1x12 -m "$memory" -t 48:00:00 \
+    result=$(/usr/local/shared/bin/addqueue --sbatch -q redwood -r -s -n 1x12 -m "$memory" -t 48:00:00 "${after[@]}" \
       -c "ROBERT $mode $run_id" -o "$project/logs/$mode-$run_id-%j.out" \
-      "$launcher" "$repo" "$archive" "$project" "$mode" "$retriever" "$relative" "$revision" "$forward_project")
+      "$launcher" "$repo" "$archive" "$project" "$mode" "$retriever" "$relative" "$revision" "$forward_project" "$forward_set")
     job=$(sed -n 's/^Submitted batch job \([0-9][0-9]*\)$/\1/p' <<< "$result")
     [[ "$job" =~ ^[0-9]+$ ]] || { printf '%s\n' "$result" >&2; exit 1; }
     printf '%s\t%s\t%s\t%s\n' "$mode" "$run_id" "$job" "$revision" | tee -a "$project/submissions.tsv"

@@ -494,13 +494,23 @@ def _install_line_mixer(opacity: Any, line_species: Sequence[str]) -> None:
 
     opacity.get_mixing_indices = exact_rectangular_lookup
 
+    kappas: list[NDArray[np.float64]] = []
+    for name in species:
+        if name not in opacity.kappas:
+            raise ValueError(f"PICASO has no correlated-k table for {name}")
+        log_k = np.asarray(opacity.kappas[name], dtype=float)
+        if np.any(np.isnan(log_k)) or np.any(np.isposinf(log_k)):
+            raise ValueError(f"PICASO log-k table for {name} contains invalid values")
+        kappas.append(log_k)
+    g_points = np.asarray(opacity.gauss_pts, dtype=float)
+    g_weights = np.asarray(opacity.gauss_wts, dtype=float)
+
     def mix_and_restore_absolute_vmr(atmosphere: Any, exclude_mol: Any = 1) -> None:
         del exclude_mol  # Frozen Stage 9 supplies continuum and Rayleigh exclusions.
         actual_species = tuple(name for name in species if name in atmosphere.molecules)
         if actual_species != species:
             raise ValueError("PICASO atmosphere does not contain every loaded line gas")
         mixes: list[NDArray[np.float64]] = []
-        kappas: list[NDArray[np.float64]] = []
         for name in species:
             values = np.asarray(atmosphere.layer["mixingratios"][name], dtype=float)
             if (
@@ -511,25 +521,11 @@ def _install_line_mixer(opacity: Any, line_species: Sequence[str]) -> None:
                 raise ValueError(
                     f"PICASO line-gas VMR for {name} must be positive and finite; no zero floor is applied"
                 )
-            if name not in opacity.kappas:
-                raise ValueError(f"PICASO has no correlated-k table for {name}")
-            log_k = np.asarray(opacity.kappas[name], dtype=float)
-            if np.any(np.isnan(log_k)) or np.any(np.isposinf(log_k)):
-                raise ValueError(
-                    f"PICASO log-k table for {name} contains invalid values"
-                )
             mixes.append(values)
-            kappas.append(log_k)
 
         indices, t_fraction, p_fraction = opacity.get_mixing_indices(atmosphere)
         corner_log_k = np.asarray(
-            mix_all_gases_gasesfly(
-                kappas,
-                mixes,
-                np.asarray(opacity.gauss_pts, dtype=float),
-                np.asarray(opacity.gauss_wts, dtype=float),
-                indices,
-            ),
+            mix_all_gases_gasesfly(kappas, mixes, g_points, g_weights, indices),
             dtype=float,
         )
         mixed_k = _zero_aware_log_blend(corner_log_k, t_fraction, p_fraction)

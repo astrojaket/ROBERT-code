@@ -11,6 +11,13 @@ retriever="${5:?retrieval framework}"
 archived_run="${6:?relative archived run path}"
 revision="${7:?verified source commit}"
 forward_project="${8:?validated shared forward project}"
+forward_set="${9:?line-only or common-cia}"
+extra=()
+case "$forward_set" in
+  common-cia) extra+=(--common-cia) ;;
+  line-only) ;;
+  *) exit 2 ;;
+esac
 read -r actual_revision < "$repo/.git/HEAD"
 [[ "$actual_revision" == "$revision" ]]
 case "$retriever" in
@@ -30,7 +37,17 @@ export MPLCONFIGDIR="$project/cache/$retriever/matplotlib" NUMBA_CACHE_DIR="$pro
 mkdir -p "$MPLCONFIGDIR" "$NUMBA_CACHE_DIR"
 environment_prefix="/mnt/users/jaketaylor/stage9-environments-picaso41-20260929/$environment"
 frozen="$archive/source/staged_code"
+for framework in robert picaso petitradtrans; do
+    [[ -s "$forward_project/$forward_set/$framework.npz" && -s "$forward_project/$forward_set/$framework.json" ]]
+done
+arguments=(
+  "$frozen" "$archive/stage9/$archived_run" "$forward_project/$forward_set"
+  "$forward_project/shared-ktable-paths.json" "$project/$mode/${archived_run%/run.json}"
+  --mode "$mode" "${extra[@]}"
+)
+# A wrapper-level successful exit is insufficient. Check the scientific
+# products before launching any MultiNest ranks.
+"$environment_prefix/bin/python" "$repo/scripts/benchmarks/run_matched_stage9.py" "${arguments[@]}" --validate-only
 exec "$frozen/scripts/launch_emission_intercomparison_v2_stage_9_mpi.sh" \
   "$environment_prefix" 12 "$environment_prefix/bin/python" "$repo/scripts/benchmarks/run_matched_stage9.py" \
-  "$frozen" "$archive/stage9/$archived_run" "$forward_project/line-only" \
-  "$forward_project/shared-ktable-paths.json" "$project/$mode/${archived_run%/run.json}" --mode "$mode"
+  "${arguments[@]}"
