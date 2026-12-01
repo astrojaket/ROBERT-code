@@ -10,6 +10,7 @@ output="${4:?new output directory}"
 revision="${5:?verified source commit}"
 stage="${6:?forward stage}"
 cells="${7:?pressure cells}"
+pilot="${8:-}"
 [[ "$cells" == 40 || "$cells" == 80 || "$cells" == 160 ]]
 read -r actual_revision < "$repo/.git/HEAD"
 [[ "$actual_revision" == "$revision" ]]
@@ -27,6 +28,47 @@ native_database=/mnt/users/jaketaylor/ROBERT-stage9-picaso41-corrected-20261005/
 shared_database="$project/line-only/picaso-shared-database"
 frozen="$archive/source/staged_code"
 data="$archive/stage1-8/data"
+
+if [[ -n "$pilot" ]]; then
+    "$PICASO_EXPECTED_PYTHON" - "$pilot" "$stage" "$project/line-only/robert.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+pilot, raw_stage, reference = sys.argv[1:]
+root = Path(pilot)
+stage = int(raw_stage)
+expected = json.loads(Path(reference).read_text())["shared_line_opacity_sha256"]
+if stage in (2, 3):
+    report = json.loads((root / "matched_stage2_to_3_picaso.json").read_text())
+    case = report["stages"][f"stage_{stage}"]["40_cells"]
+    expected_cases = (12, 12) if stage == 2 else (8, 6)
+    valid = (
+        report["status"] == "complete"
+        and report["picaso_version"] == "4.1"
+        and report["shared_inputs"]["line_source_sha256"] == expected
+        and (case["case_count"], case["supported_case_count"]) == expected_cases
+        and (root / f"stage_{stage}/40_cells.npz").stat().st_size > 0
+    )
+else:
+    report = json.loads((root / "run_manifest.json").read_text())
+    runs = report["runs"]
+    valid = (
+        report["worker_execution_status"] == "complete"
+        and report["shared_line_opacity_sha256"] == expected
+        and report["stage_summary"][raw_stage]["status"] == "complete"
+        and bool(runs)
+        and all(
+            run["pressure_cells"] == 40
+            and run["finite_case_count"] == run["case_count"]
+            and (root / run["output_path_relative"]).stat().st_size > 0
+            for run in runs
+        )
+    )
+if not valid:
+    raise ValueError(f"Stage {stage} 40-layer pilot did not pass")
+PY
+fi
 
 case "$stage" in
   2|3)
