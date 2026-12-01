@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Replay an October Stage 9 retrieval with a pinned ROBERT checkout."""
+
 from __future__ import annotations
 
 import argparse
@@ -22,7 +23,9 @@ FROZEN_HASHES = {
     "src/robert_exoplanets/diagnostics/emission_intercomparison_v2_stage_9.py": "67f94938a2a0be1fd7ad8001f609912f443a3b5bd1bc229c7cf76313e8daed28",
 }
 RUNNER = "examples/run_emission_intercomparison_v2_stage_9_retrieval.py"
-COMMON_CONTRACT_HASH = "243e3e55c8d794bc44c12666e201aebe77eb33b0c4b42e2a5e14b34b8d129a4f"
+COMMON_CONTRACT_HASH = (
+    "243e3e55c8d794bc44c12666e201aebe77eb33b0c4b42e2a5e14b34b8d129a4f"
+)
 INJECTOR_ARCHIVE_HASHES = {
     "picaso": "a753bdfa8331d2647acb23f1022f898648a499fa3f1d6c4476c326aad19c0bd7",
     "petitradtrans": "ad57b95da06485befab9ca7cfe72e3ce5a4b5f610d934199a25d25da4e19b610",
@@ -54,7 +57,11 @@ def load_frozen_support(frozen: Path) -> None:
     import robert_exoplanets
     from robert_exoplanets import diagnostics
 
-    if not Path(robert_exoplanets.__file__).resolve().is_relative_to(REPOSITORY / "src"):
+    if (
+        not Path(robert_exoplanets.__file__)
+        .resolve()
+        .is_relative_to(REPOSITORY / "src")
+    ):
         raise RuntimeError("ROBERT did not import from the selected release checkout")
     diagnostics.__path__.append(str(frozen / "src/robert_exoplanets/diagnostics"))
 
@@ -70,15 +77,25 @@ def main() -> None:
     config = args.run_config.resolve(strict=True)
     run = json.loads(config.read_text())
     project_root = Path(run["project_root"]).resolve()
-    if not config.is_relative_to(project_root) or Path(run["run_directory"]).resolve() != config.parent:
-        raise ValueError("The run config and output must share the isolated run directory")
+    if (
+        not config.is_relative_to(project_root)
+        or Path(run["run_directory"]).resolve() != config.parent
+    ):
+        raise ValueError(
+            "The run config and output must share the isolated run directory"
+        )
     if not config.parent.is_relative_to(project_root / "runs"):
-        raise ValueError("The run directory must be within the new project's runs directory")
+        raise ValueError(
+            "The run directory must be within the new project's runs directory"
+        )
     if project_root.is_relative_to(frozen.parent.parent):
         raise ValueError("The October archive is read-only for this replay")
     if sha256(Path(run["common_contract"])) != COMMON_CONTRACT_HASH:
         raise ValueError("The replay common contract differs from October")
-    if sha256(Path(run["injection_product"])) != INJECTOR_ARCHIVE_HASHES[run["injector"]]:
+    if (
+        sha256(Path(run["injection_product"]))
+        != INJECTOR_ARCHIVE_HASHES[run["injector"]]
+    ):
         raise ValueError("The replay injection differs from October")
 
     load_frozen_support(frozen)

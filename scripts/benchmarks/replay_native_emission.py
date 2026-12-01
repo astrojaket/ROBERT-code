@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Replay the four benchmark spectra from native correlated-k inputs."""
+
 from __future__ import annotations
 
 import argparse
@@ -50,14 +51,23 @@ def main() -> None:
         truth_parameters,
     )
 
-    version = importlib.metadata.version(args.framework) if args.framework != "robert" else None
+    version = (
+        importlib.metadata.version(args.framework)
+        if args.framework != "robert"
+        else None
+    )
     expected = {"picaso": "4.1", "petitradtrans": "3.4.0"}.get(args.framework)
     if expected and version != expected:
         raise RuntimeError(f"Expected {args.framework} {expected}, found {version}")
     revision = checkout_revision()
-    report = {"framework": args.framework, "framework_version": version,
-              "robert_git_commit": revision, "common_contract_sha256": COMMON_CONTRACT_HASH,
-              "opacity_mode": "archived_native", "scenarios": {}}
+    report = {
+        "framework": args.framework,
+        "framework_version": version,
+        "robert_git_commit": revision,
+        "common_contract_sha256": COMMON_CONTRACT_HASH,
+        "opacity_mode": "archived_native",
+        "scenarios": {},
+    }
     arrays = {}
     common = load_common_contract(common_path)
     for scenario in SCENARIOS:
@@ -67,13 +77,19 @@ def main() -> None:
         depth = forward.eclipse_depth(truth)
         if depth.shape != forward.r100_centers.shape or not np.all(np.isfinite(depth)):
             raise RuntimeError(f"Invalid {args.framework} spectrum for {scenario}")
-        reference_path = archive / "injections" / args.framework / scenario / "native_mean.npz"
+        reference_path = (
+            archive / "injections" / args.framework / scenario / "native_mean.npz"
+        )
         with np.load(reference_path, allow_pickle=False) as reference:
-            np.testing.assert_array_equal(reference["wavelength_micron"], forward.r100_centers)
+            np.testing.assert_array_equal(
+                reference["wavelength_micron"], forward.r100_centers
+            )
             archived_depth = reference["eclipse_depth"]
         mask = (forward.r100_centers >= 0.6) & (forward.r100_centers <= 12.0)
         if np.any(depth[mask] < 0):
-            raise RuntimeError(f"Negative {args.framework} eclipse depth within the comparison range")
+            raise RuntimeError(
+                f"Negative {args.framework} eclipse depth within the comparison range"
+            )
         difference = (depth[mask] - archived_depth[mask]) * 1e6
         arrays["wavelength_micron"] = forward.r100_centers
         arrays[f"{scenario}_eclipse_depth"] = depth
