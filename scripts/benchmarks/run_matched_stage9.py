@@ -12,7 +12,11 @@ import sys
 
 import numpy as np
 
-from run_shared_ktable_emission import CANONICAL_SHA256, make_prt_forward
+from run_shared_ktable_emission import (
+    CANONICAL_SHA256,
+    make_prt_forward,
+    restrict_comparison_bins,
+)
 from run_stage9_replay import (
     COMMON_CONTRACT_HASH,
     REPOSITORY,
@@ -38,6 +42,10 @@ def forward_product(directory, framework, scenario, mode, wavelength, *, cia):
         raise ValueError(f"Unexpected ExoMol source files in {path}")
     if mode not in metadata["scenarios"][scenario]:
         raise ValueError(f"No verified {mode} {scenario} output in {path}")
+    start, stop = metadata["common_bin_range"]
+    if not 0 <= start < stop <= wavelength.size:
+        raise ValueError(f"Invalid comparison bin range in {path}")
+    wavelength = wavelength[start:stop]
     with np.load(path, allow_pickle=False) as arrays:
         np.testing.assert_array_equal(wavelength, arrays["wavelength_micron"])
         depth = arrays[f"{mode}_{scenario}_depth"]
@@ -148,12 +156,19 @@ def main():
     _, _, retrieval_metadata = forward_product(
         products, retriever, scenario, args.mode, wavelength, cia=args.common_cia
     )
-    for key in ("robert_git_commit", "shared_line_opacity_sha256", "shared_cia_sha256"):
+    for key in (
+        "robert_git_commit",
+        "shared_line_opacity_sha256",
+        "shared_cia_sha256",
+        "common_bin_range",
+    ):
         if injection_metadata.get(key) != retrieval_metadata.get(key):
             raise ValueError(
                 f"The injector and retriever forward runs disagree on {key}"
             )
     forward_revision = injection_metadata["robert_git_commit"]
+    start, stop = injection_metadata["common_bin_range"]
+    wavelength = wavelength[start:stop]
     paths = {
         gas: Path(path).resolve(strict=True)
         for gas, path in json.loads(args.shared_paths.read_text()).items()
@@ -234,6 +249,7 @@ def main():
         picaso_database,
         cia_tables,
     )
+    restrict_comparison_bins(forward, start, stop)
     opacity_inputs = (
         CANONICAL_SHA256
         if args.mode == "shared"

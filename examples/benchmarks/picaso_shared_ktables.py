@@ -469,6 +469,22 @@ def _restore_absolute_line_vmr(
     return mixed * AVOGADRO_PER_MOLE * total_vmr[:, None, None]
 
 
+def _exact_wavelength_support(wavenumber, edges):
+    """Convert the declared shared wavenumber edges to exact wavelength bins."""
+    if edges is None:
+        raise ValueError("Shared PICASO tables must declare spectral bin edges")
+    centers = 1.0e4 / wavenumber
+    first = 1.0e4 / edges[:-1]
+    second = 1.0e4 / edges[1:]
+    order = np.argsort(centers)
+    return (
+        centers[order],
+        np.minimum(first, second)[order],
+        np.maximum(first, second)[order],
+        order.astype(np.int64),
+    )
+
+
 def _install_line_mixer(opacity: Any, line_species: Sequence[str]) -> None:
     """Use native PICASO resort-rebin mixing with exact-zero-safe P/T blending."""
 
@@ -613,15 +629,21 @@ def _make_forward_class() -> type[Any]:
             self._picaso_delta_wavenumber = np.asarray(
                 self.opacity.delta_wno, dtype=float
             )
+            if expected_axes is None:
+                support = frozen._picaso_native_wavelength_support(
+                    self._picaso_wavenumber, self._picaso_delta_wavenumber
+                )
+            else:
+                support = _exact_wavelength_support(
+                    self._picaso_wavenumber,
+                    expected_axes["wavenumber_edges_cm_inverse"],
+                )
             (
                 self._picaso_wavelength,
                 self._picaso_bin_lower_micron,
                 self._picaso_bin_upper_micron,
                 self._picaso_wavelength_order,
-            ) = frozen._picaso_native_wavelength_support(
-                self._picaso_wavenumber,
-                self._picaso_delta_wavenumber,
-            )
+            ) = support
             self.native_binning_method = "picaso_native_bin_support_overlap"
 
     return PicasoLineOnlyForward
@@ -716,6 +738,11 @@ def run_synthetic_self_test() -> None:
 
     bundle = _synthetic_bundle()
     data = _bundle_data(bundle)
+    _, lower, upper, order = _exact_wavelength_support(
+        data["wavenumber_cm_inverse"], data["wavenumber_edges_cm_inverse"]
+    )
+    np.testing.assert_array_equal(lower[1:], upper[:-1])
+    np.testing.assert_array_equal(order, [2, 1, 0])
     with tempfile.TemporaryDirectory(prefix="picaso-shared-ktables-self-test-") as root:
         target = Path(root) / "tables"
         manifest = write_picaso_resortrebin_database(bundle, target)

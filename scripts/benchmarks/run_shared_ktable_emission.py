@@ -56,6 +56,27 @@ def make_prt_forward(native, common, scenario, *, cia=False):
     return forward
 
 
+def common_complete_bins(spectral, shared_edges):
+    """Select entire archived R=100 bins inside the shared opacity support."""
+    if shared_edges is None:
+        raise ValueError("Shared tables must declare spectral-bin boundaries")
+    target_edges = np.asarray(spectral["r100_edges_micron"], dtype=float)
+    lower = 1.0e4 / np.max(shared_edges)
+    upper = 1.0e4 / np.min(shared_edges)
+    start = int(np.searchsorted(target_edges, lower, side="left"))
+    stop = int(np.searchsorted(target_edges, upper, side="right")) - 1
+    if not 0 <= start < stop < target_edges.size:
+        raise ValueError("Shared opacities do not cover complete comparison bins")
+    return start, stop
+
+
+def restrict_comparison_bins(forward, start, stop):
+    """Use matching data, stellar flux and wavelength boundaries in every code."""
+    forward.r100_centers = forward.r100_centers[start:stop]
+    forward.r100_edges = forward.r100_edges[start : stop + 1]
+    forward.stellar_r100 = forward.stellar_r100[start:stop]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("frozen_source", type=Path)
@@ -104,6 +125,9 @@ def main():
         raise ValueError(
             "Shared opacity bytes differ from the October ExoMol pRT tables"
         )
+    bin_range = common_complete_bins(
+        common["spectral_contract"], bundle.wavenumber_edges_cm_inverse
+    )
     cia_tables, cia_sources = {}, {}
     if args.common_cia:
         from shared_cia import load_common_cia
@@ -118,6 +142,7 @@ def main():
         "robert_git_commit": checkout_revision(),
         "shared_line_opacity_sha256": dict(bundle.source_sha256),
         "shared_opacity_axes_sha256": bundle.common_axes_sha256,
+        "common_bin_range": list(bin_range),
         "cia": args.common_cia,
         "shared_cia_sha256": {
             pair: source["sha256"] for pair, source in cia_sources.items()
@@ -215,6 +240,10 @@ def main():
             else:
                 forward = native.RobertNativeForward(common, scenario)
                 forward.cia_tables.clear()
+            if forward.r100_centers.size == len(
+                common["spectral_contract"]["r100_centers_micron"]
+            ):
+                restrict_comparison_bins(forward, *bin_range)
             low = forward.eclipse_depth(perturbed_low)
             high = forward.eclipse_depth(perturbed_high)
             depth = forward.eclipse_depth(truth)
