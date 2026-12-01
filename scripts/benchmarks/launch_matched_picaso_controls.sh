@@ -42,12 +42,24 @@ expected = json.loads(Path(reference).read_text())["shared_line_opacity_sha256"]
 if stage in (2, 3):
     report = json.loads((root / "matched_stage2_to_3_picaso.json").read_text())
     case = report["stages"][f"stage_{stage}"]["40_cells"]
-    expected_cases = (12, 12) if stage == 2 else (8, 6)
+    if stage == 2:
+        cases = case["cases"]
+        coverage = (
+            len(cases) == case["case_count"] == 12
+            and sum(row["supported"] for row in cases) == case["supported_case_count"] > 0
+            and all(
+                row["supported"]
+                or row.get("unsupported_reason") == "picaso_sh4_zero_layer_optical_depth"
+                for row in cases
+            )
+        )
+    else:
+        coverage = (case["case_count"], case["supported_case_count"]) == (8, 6)
     valid = (
         report["status"] == "complete"
         and report["picaso_version"] == "4.1"
         and report["shared_inputs"]["line_source_sha256"] == expected
-        and (case["case_count"], case["supported_case_count"]) == expected_cases
+        and coverage
         and (root / f"stage_{stage}/40_cells.npz").stat().st_size > 0
     )
 else:

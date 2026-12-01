@@ -34,6 +34,7 @@ COMMON_RELATIVE = Path("docs/data/emission_intercomparison/version_2/common_cont
 STAGES = (2, 3)
 RESOLUTIONS = (40, 80, 160)
 MOLECULAR_SPECIES = ("H2O", "CO", "CO2", "CH4")
+STAGE2_ZERO_DEPTH_REASON = "picaso_sh4_zero_layer_optical_depth"
 
 
 def _sha256(path: Path) -> str:
@@ -214,6 +215,7 @@ def _make_opacity(
     species: tuple[str, ...],
     *,
     expected_axes: Any,
+    comparison_band_edges_micron: np.ndarray | None = None,
 ) -> Any:
     _, _, jdi, install_mixer = _picaso_imports()
     opacity = jdi.opannection(
@@ -237,8 +239,174 @@ def _make_opacity(
     ):
         if not np.array_equal(np.asarray(getattr(opacity, attribute)), expected):
             raise ValueError(f"PICASO changed the shared {attribute} axis")
+    if comparison_band_edges_micron is not None:
+        _restrict_opacity_to_comparison_band(opacity, comparison_band_edges_micron)
     install_mixer(opacity, species)
     return opacity
+
+
+def _raw_spectral_band_mask(
+    wavenumber_cm_inverse: np.ndarray,
+    delta_wavenumber_cm_inverse: np.ndarray,
+    comparison_band_edges_micron: np.ndarray,
+) -> np.ndarray:
+    wno = np.asarray(wavenumber_cm_inverse, dtype=float)
+    widths = np.abs(np.asarray(delta_wavenumber_cm_inverse, dtype=float))
+    edges = np.asarray(comparison_band_edges_micron, dtype=float)
+    if (
+        wno.ndim != 1
+        or widths.shape != wno.shape
+        or edges.ndim != 1
+        or edges.size < 2
+        or np.any(~np.isfinite(wno))
+        or np.any(~np.isfinite(widths))
+        or np.any(widths <= 0.0)
+        or np.any(~np.isfinite(edges))
+        or np.any(edges <= 0.0)
+        or np.any(np.diff(edges) <= 0.0)
+    ):
+        raise ValueError("PICASO spectral bins or comparison-band edges are invalid")
+    band_lower_wno = 1.0e4 / float(edges[-1])
+    band_upper_wno = 1.0e4 / float(edges[0])
+    bin_lower_wno = wno - 0.5 * widths
+    bin_upper_wno = wno + 0.5 * widths
+    mask = (bin_upper_wno > band_lower_wno) & (bin_lower_wno < band_upper_wno)
+    if not np.any(mask):
+        raise ValueError("PICASO raw opacity grid has no bins in the comparison band")
+    return mask
+
+
+def _restrict_opacity_to_comparison_band(
+    opacity: Any, comparison_band_edges_micron: np.ndarray
+) -> dict[str, Any]:
+    """Slice a loaded in-memory opacity object to exact overlapping raw bins."""
+
+    original_wno = np.asarray(opacity.wno, dtype=float)
+    original_widths = np.asarray(opacity.delta_wno, dtype=float)
+    mask = _raw_spectral_band_mask(
+        original_wno, original_widths, comparison_band_edges_micron
+    )
+    if np.all(mask):
+        return {
+            "raw_bin_count_before": int(mask.size),
+            "raw_bin_count_used": int(mask.size),
+            "raw_bin_selection": "all loaded bins overlap the comparison band",
+        }
+    for name in ("wno", "delta_wno"):
+        setattr(opacity, name, np.asarray(getattr(opacity, name))[mask])
+    if hasattr(opacity, "wave"):
+        wave = np.asarray(opacity.wave)
+        if wave.shape == mask.shape:
+            opacity.wave = wave[mask]
+    for name in ("kappas",):
+        tables = getattr(opacity, name, None)
+        if isinstance(tables, dict):
+            for species, values in tables.items():
+                table = np.asarray(values)
+                if table.ndim < 2 or table.shape[-2] != mask.size:
+                    raise ValueError(
+                        f"PICASO {species} table does not match its full spectral axis"
+                    )
+                tables[species] = table[..., mask, :]
+    rayleigh = getattr(opacity, "rayleigh_opa", None)
+    if isinstance(rayleigh, dict):
+        for species, values in tuple(rayleigh.items()):
+            array = np.asarray(values)
+            if array.ndim > 0 and array.shape[-1] == mask.size:
+                rayleigh[species] = array[..., mask]
+    opacity.nwno = int(np.count_nonzero(mask))
+    return {
+        "raw_bin_count_before": int(mask.size),
+        "raw_bin_count_used": int(np.count_nonzero(mask)),
+        "raw_bin_selection": "exact raw bins whose wavenumber edges overlap the frozen R100 comparison band",
+    }
+
+
+class _ZeroLayerOpticalDepthDetected(Exception):
+    def __init__(self, details: dict[str, Any]) -> None:
+        super().__init__(STAGE2_ZERO_DEPTH_REASON)
+        self.details = details
+
+
+class _Stage2ZeroLayerDepthGuard:
+    """Stop only PICASO SH4 calls with exact-zero optical depth in-band."""
+
+    def __init__(
+        self, justdoit: Any, comparison_band_edges_micron: np.ndarray
+    ) -> None:
+        self.justdoit = justdoit
+        self.comparison_band_edges_micron = np.asarray(
+            comparison_band_edges_micron, dtype=float
+        )
+        self.opacity: Any | None = None
+        self.active_case: int | None = None
+        self.records: dict[int, dict[str, Any]] = {}
+        self._original_thermal: Any = None
+
+    def __enter__(self) -> _Stage2ZeroLayerDepthGuard:
+        self._original_thermal = self.justdoit.get_thermal_SH
+
+        def guarded_thermal(*args: Any, **kwargs: Any) -> Any:
+            stream = args[18] if len(args) > 18 else kwargs.get("stream")
+            if self.active_case is not None and stream == 4:
+                if self.opacity is None:
+                    raise RuntimeError("Stage 2 SH4 guard has no loaded opacity axes")
+                wno = np.asarray(args[1] if len(args) > 1 else kwargs["wno"], dtype=float)
+                dtau = np.asarray(args[6] if len(args) > 6 else kwargs["dtau"], dtype=float)
+                if not np.array_equal(wno, np.asarray(self.opacity.wno, dtype=float)):
+                    raise RuntimeError("Stage 2 SH4 wavenumber axis changed after band slicing")
+                if dtau.ndim != 2 or dtau.shape[1] != wno.size:
+                    raise RuntimeError("Stage 2 SH4 layer optical depth has an unexpected shape")
+                band_mask = _raw_spectral_band_mask(
+                    wno,
+                    np.asarray(self.opacity.delta_wno, dtype=float),
+                    self.comparison_band_edges_micron,
+                )
+                zero_mask = dtau[:, band_mask] == 0.0
+                if np.any(zero_mask):
+                    raw_indices = np.flatnonzero(band_mask)
+                    local_bins = np.flatnonzero(np.any(zero_mask, axis=0))
+                    raw_bins = raw_indices[local_bins]
+                    details = {
+                        "unsupported_reason": STAGE2_ZERO_DEPTH_REASON,
+                        "comparison_band_bounds_micron": [
+                            float(self.comparison_band_edges_micron[0]),
+                            float(self.comparison_band_edges_micron[-1]),
+                        ],
+                        "zero_layer_optical_depth_cell_count_per_sh_call": int(np.count_nonzero(zero_mask)),
+                        "affected_layer_indices": np.flatnonzero(np.any(zero_mask, axis=1)).astype(int).tolist(),
+                        "affected_sliced_spectral_indices": raw_bins.astype(int).tolist(),
+                        "affected_wavelength_centers_micron": (1.0e4 / wno[raw_bins]).astype(float).tolist(),
+                    }
+                    self.records[self.active_case] = details
+                    raise _ZeroLayerOpticalDepthDetected(details)
+            return self._original_thermal(*args, **kwargs)
+
+        self.justdoit.get_thermal_SH = guarded_thermal
+        return self
+
+    @contextmanager
+    def case(self, case_index: int):
+        previous = self.active_case
+        self.active_case = int(case_index)
+        try:
+            yield
+        finally:
+            self.active_case = previous
+
+    def set_opacity(self, opacity: Any) -> None:
+        self.opacity = opacity
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.justdoit.get_thermal_SH = self._original_thermal
+
+    def serializable_records(self, case_count: int) -> tuple[list[str | None], list[dict[str, Any] | None]]:
+        reasons: list[str | None] = [None] * case_count
+        details: list[dict[str, Any] | None] = [None] * case_count
+        for case_index, record in self.records.items():
+            reasons[case_index] = STAGE2_ZERO_DEPTH_REASON
+            details[case_index] = dict(record)
+        return reasons, details
 
 
 def _picaso_case_setup(
@@ -274,7 +442,11 @@ def _picaso_case_setup(
 
 
 def _run_shared_stage2(
-    contract: dict[str, np.ndarray], database: Path, bundle: Any, worker: Any
+    contract: dict[str, np.ndarray],
+    database: Path,
+    bundle: Any,
+    worker: Any,
+    comparison_band_edges_micron: np.ndarray,
 ) -> dict[str, np.ndarray]:
     """Run each isolated absorber with a singleton shared-table mixer."""
 
@@ -292,50 +464,76 @@ def _run_shared_stage2(
     wavelength = np.empty(0)
     weights: np.ndarray | None = None
     exclude_mol = picaso41_exclude_mol(continuum=gas_names, rayleigh=gas_names)
+    _, _, jdi, _ = _picaso_imports()
+    zero_guard = _Stage2ZeroLayerDepthGuard(jdi, comparison_band_edges_micron)
 
-    for species in MOLECULAR_SPECIES:
-        selected = [index for index, value in enumerate(case_species) if value == species]
-        if not selected:
-            continue
-        opacity = _make_opacity(database, (species,), expected_axes=bundle)
-        for case_index in selected:
-            case = _picaso_case_setup(
-                contract,
-                case_index,
-                gas_names=gas_names,
-                exclude_mol=exclude_mol,
-                stage3=False,
+    with zero_guard:
+        for species in MOLECULAR_SPECIES:
+            selected = [index for index, value in enumerate(case_species) if value == species]
+            if not selected:
+                continue
+            opacity = _make_opacity(
+                database,
+                (species,),
+                expected_axes=bundle,
+                comparison_band_edges_micron=comparison_band_edges_micron,
             )
-            started = perf_counter()
-            result = case.spectrum(opacity, calculation="thermal", full_output=True)
-            timings[case_index] = perf_counter() - started
-            native_wavelength = 1.0e4 / np.asarray(result["wavenumber"], dtype=float)
+            zero_guard.set_opacity(opacity)
+            native_wavelength = 1.0e4 / np.asarray(opacity.wno, dtype=float)
             order = np.argsort(native_wavelength)
             wavelength = native_wavelength[order]
-            native_flux = np.asarray(result["thermal"], dtype=float)[order] * 0.1
-            full = result["full_output"]
-            gas_tau = np.asarray(full["taugas"], dtype=float)[:, order]
-            output_flux[case_index] = native_flux
-            native_tau[case_index] = gas_tau
-            finite[case_index] = bool(np.all(np.isfinite(native_flux)))
-            formal = worker._formal_contribution(
-                wavelength,
-                contract["temperature_edges_k"][case_index],
-                gas_tau,
-                np.asarray(opacity.gauss_wts, dtype=float),
-                contract["emission_mu"],
-                contract["disk_weights"],
-                normalize=False,
-            )
-            formal_flux[case_index] = np.pi * np.sum(formal, axis=0)
-            contribution[case_index] = worker._normalize(formal)
-            current_weights = np.asarray(opacity.gauss_wts, dtype=float)
-            if weights is not None and not np.array_equal(weights, current_weights):
-                raise ValueError("PICASO changed g weights between singleton species")
-            weights = current_weights
+            for case_index in selected:
+                case = _picaso_case_setup(
+                    contract,
+                    case_index,
+                    gas_names=gas_names,
+                    exclude_mol=exclude_mol,
+                    stage3=False,
+                )
+                started = perf_counter()
+                try:
+                    with zero_guard.case(case_index):
+                        result = case.spectrum(opacity, calculation="thermal", full_output=True)
+                except _ZeroLayerOpticalDepthDetected:
+                    timings[case_index] = perf_counter() - started
+                    nwave = np.asarray(opacity.wno).size
+                    nlayer = int(contract["pressure_centers_bar"].size)
+                    ngauss = np.asarray(opacity.gauss_wts).size
+                    output_flux[case_index] = np.full(nwave, np.nan)
+                    formal_flux[case_index] = np.full(nwave, np.nan)
+                    native_tau[case_index] = np.full((nlayer, nwave, ngauss), np.nan)
+                    contribution[case_index] = np.full((nlayer, nwave), np.nan)
+                    finite[case_index] = False
+                else:
+                    timings[case_index] = perf_counter() - started
+                    native_wavelength = 1.0e4 / np.asarray(result["wavenumber"], dtype=float)
+                    order = np.argsort(native_wavelength)
+                    wavelength = native_wavelength[order]
+                    native_flux = np.asarray(result["thermal"], dtype=float)[order] * 0.1
+                    full = result["full_output"]
+                    gas_tau = np.asarray(full["taugas"], dtype=float)[:, order]
+                    output_flux[case_index] = native_flux
+                    native_tau[case_index] = gas_tau
+                    finite[case_index] = bool(np.all(np.isfinite(native_flux)))
+                    formal = worker._formal_contribution(
+                        wavelength,
+                        contract["temperature_edges_k"][case_index],
+                        gas_tau,
+                        np.asarray(opacity.gauss_wts, dtype=float),
+                        contract["emission_mu"],
+                        contract["disk_weights"],
+                        normalize=False,
+                    )
+                    formal_flux[case_index] = np.pi * np.sum(formal, axis=0)
+                    contribution[case_index] = worker._normalize(formal)
+                current_weights = np.asarray(opacity.gauss_wts, dtype=float)
+                if weights is not None and not np.array_equal(weights, current_weights):
+                    raise ValueError("PICASO changed g weights between singleton species")
+                weights = current_weights
 
     if any(value is None for group in (output_flux, formal_flux, native_tau, contribution) for value in group):
         raise RuntimeError("Stage 2 shared run omitted a frozen contract case")
+    reasons, details = zero_guard.serializable_records(case_count)
     return {
         "wavelength_micron": wavelength,
         "flux_w_m2_m": np.asarray(output_flux, dtype=float),
@@ -347,6 +545,8 @@ def _run_shared_stage2(
         ),
         "runtime_s": timings,
         "g_weights": np.asarray(weights, dtype=float),
+        "unsupported_reason_by_case": reasons,
+        "unsupported_details_by_case": details,
     }
 
 
@@ -493,11 +693,43 @@ def _compare_stage(
         if not np.array_equal(native_supported, shared_supported):
             raise ValueError("Stage 3 shared and native PICASO support masks differ")
         supported = native_supported
+        unsupported_reasons: list[str | None] = [None] * len(contract["case_id"])
+        unsupported_details: list[dict[str, Any] | None] = [None] * len(contract["case_id"])
     else:
-        supported = np.asarray(native.get("native_spectrum_finite_case_mask", np.ones(len(contract["case_id"]))), dtype=bool)
-        supported &= np.asarray(shared["native_spectrum_finite_case_mask"], dtype=bool)
-        if not np.all(supported):
-            raise ValueError("Stage 2 shared/native spectra must be finite for every frozen case")
+        native_supported = np.asarray(
+            native.get("native_spectrum_finite_case_mask", np.ones(len(contract["case_id"]))),
+            dtype=bool,
+        )
+        shared_supported = np.asarray(
+            shared["native_spectrum_finite_case_mask"], dtype=bool
+        )
+        expected_shape = (len(contract["case_id"]),)
+        if native_supported.shape != expected_shape or shared_supported.shape != expected_shape:
+            raise ValueError("Stage 2 finite masks do not match the frozen contract")
+        if not np.all(native_supported):
+            raise ValueError("Stage 2 frozen native PICASO spectra must remain finite")
+        unsupported_reasons = list(shared["unsupported_reason_by_case"])
+        unsupported_details = list(shared["unsupported_details_by_case"])
+        if len(unsupported_reasons) != len(contract["case_id"]) or len(unsupported_details) != len(contract["case_id"]):
+            raise ValueError("Stage 2 unsupported-case metadata does not match its contract")
+        for index, (is_supported, reason) in enumerate(
+            zip(shared_supported, unsupported_reasons, strict=True)
+        ):
+            detail = unsupported_details[index]
+            if is_supported:
+                if reason is not None or detail is not None:
+                    raise ValueError(f"Stage 2 case {index} is supported but has unsupported metadata")
+            else:
+                if reason != STAGE2_ZERO_DEPTH_REASON:
+                    raise ValueError(f"Stage 2 case {index} has an unknown unsupported condition")
+                if (
+                    not isinstance(detail, dict)
+                    or detail.get("unsupported_reason") != reason
+                    or not detail.get("affected_layer_indices")
+                    or not detail.get("affected_sliced_spectral_indices")
+                ):
+                    raise ValueError(f"Stage 2 case {index} lacks exact-zero location details")
+        supported = native_supported & shared_supported
 
     finite_binned = np.all(np.isfinite(native_binned), axis=1) & np.all(
         np.isfinite(shared_binned), axis=1
@@ -511,6 +743,9 @@ def _compare_stage(
             "case_id": str(case_id),
             "supported": bool(supported[index]),
         }
+        if stage == 2:
+            record["unsupported_reason"] = unsupported_reasons[index]
+            record["unsupported_details"] = unsupported_details[index]
         if supported[index]:
             record["native_vs_shared_source"] = diagnostics._difference(
                 native_binned[index], shared_binned[index], common
@@ -733,7 +968,13 @@ def _run(
                 native = context["stage2_worker"]._picaso(
                     contract, ck_directory=native_database
                 )
-                shared = _run_shared_stage2(contract, shared_database, bundle, worker)
+                shared = _run_shared_stage2(
+                    contract,
+                    shared_database,
+                    bundle,
+                    worker,
+                    comparison_band_edges_micron=comparison_common.spectral.r100_edges_micron,
+                )
             else:
                 native = context["stage3_worker"]._picaso(
                     contract, ck_directory=native_database
@@ -756,6 +997,26 @@ def _run(
                 r100_edges_micron=comparison_common.spectral.r100_edges_micron,
                 flux_native_w_m2_m=native["flux_w_m2_m"],
                 flux_shared_w_m2_m=shared["flux_w_m2_m"],
+                unsupported_reason_by_case=np.asarray(
+                    [
+                        reason or ""
+                        for reason in shared.get(
+                            "unsupported_reason_by_case",
+                            [None] * len(contract["case_id"]),
+                        )
+                    ],
+                    dtype=str,
+                ),
+                unsupported_details_json=np.asarray(
+                    [
+                        json.dumps(item, sort_keys=True) if item is not None else ""
+                        for item in shared.get(
+                            "unsupported_details_by_case",
+                            [None] * len(contract["case_id"]),
+                        )
+                    ],
+                    dtype=str,
+                ),
                 binned_flux_native_w_m2_m=metrics.pop("binned_flux_native_w_m2_m"),
                 binned_flux_shared_w_m2_m=metrics.pop("binned_flux_shared_w_m2_m"),
                 supported=np.asarray([row["supported"] for row in metrics["cases"]]),
@@ -768,6 +1029,10 @@ def _run(
                 "elapsed_seconds": elapsed,
                 **metrics,
             }
+        if stage_number == 2 and not any(
+            int(value["supported_case_count"]) > 0 for value in stage_report.values()
+        ):
+            raise ValueError("Stage 2 run has no supported shared-opacity cases")
         report["stages"][f"stage_{stage_number}"] = stage_report
     report["status"] = "complete"
     report_path = output / "matched_stage2_to_3_picaso.json"

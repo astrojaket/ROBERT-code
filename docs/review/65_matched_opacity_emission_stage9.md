@@ -68,3 +68,28 @@ The table gives the root mean square difference in eclipse depth over the
 These spectra use ROBERT commit `8ec4d6d5803bda5d5966901ad8207ae7e04b4fb4`.
 Both sets disable CIA and gas Rayleigh scattering and use the same complete
 comparison bins.
+
+## Shared-CIA forward result
+
+All three codes produced finite spectra and CO responses for all four cases
+with the same four molecular files and two CIA files. The carbon monoxide
+response uses a central difference with a 0.1 dex perturbation on each side.
+The table gives eclipse-depth RMS differences over 0.6–12 µm in ppm.
+
+| Atmosphere | ROBERT and PICASO | ROBERT and petitRADTRANS | PICASO and petitRADTRANS |
+| --- | ---: | ---: | ---: |
+| Clear, non-inverted | 4.35 | 1.78 | 3.19 |
+| Clear, inverted | 7.61 | 2.58 | 7.33 |
+| Grey absorbing cloud, non-inverted | 1.99 | 0.87 | 1.37 |
+| Grey scattering cloud, non-inverted | 0.80 | 9.91 | 9.82 |
+
+## Earlier PICASO forward controls
+
+Stage 2 tests each molecular absorber separately. The native PICASO SH4
+solver divides the source-function gradient by layer optical depth. The new
+CH₄ table contains exact zero coefficients. The control reports a case as
+unsupported when the solver receives zero layer optical depth and continues
+with the other cases. It preserves the original opacity coefficients.
+
+Stage 3 reports the two H₂–He-only cases as unsupported in PICASO. The
+frozen PICASO exclusion API cannot select H₂–He independently of H₂–H₂.
